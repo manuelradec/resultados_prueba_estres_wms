@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Reporte de Prueba de Estrés – Servidor (híbrido v5)</title>
+  <style>
+    :root { --bg:#0f1115; --card:#151822; --text:#e6e7ea; --muted:#9aa0aa; --accent:#3ba0ff; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; background:var(--bg); color:var(--text); }
+    header { padding: 20px 24px; border-bottom:1px solid #222633; position:sticky; top:0; background:linear-gradient(180deg,var(--bg),rgba(15,17,21,.8)); }
+    main { padding: 18px; max-width: 1200px; margin: 0 auto; }
+    .grid { display:grid; grid-template-columns: 1fr; gap: 16px; }
+    @media (min-width: 960px){ .grid{ grid-template-columns: 1fr 1fr; } }
+    .card { background:var(--card); border:1px solid #232736; border-radius:14px; padding:14px; }
+    .muted { color:var(--muted); font-size:12px; }
+    .row { display:flex; gap:10px; flex-wrap: wrap; align-items:center; }
+    .pill { background:#1b2030; border:1px dashed #2a2f42; padding:10px 12px; border-radius:12px; }
+    .dropzone { border:2px dashed #2a2f42; background:#10131b; padding:16px; border-radius:14px; text-align:center; color:var(--muted); }
+    input[type="file"] { display:none; }
+    button, select { background:#121623; color:var(--text); border:1px solid #2a2f42; border-radius:10px; padding:8px 10px; cursor:pointer; }
+    .kpi { display:grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap:10px; }
+    @media(min-width: 720px){ .kpi{ grid-template-columns: repeat(4, minmax(0,1fr)); } }
+    .kpi .tile { background:#10131b; border:1px solid #22263a; border-radius:12px; padding:12px; }
+    .tile .label { color:var(--muted); font-size:12px; }
+    .tile .value { font-weight:600; font-size:18px; margin-top:2px; }
+    canvas { max-height: 340px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Reporte de Prueba de Estrés – Servidor</h1>
+    <div class="muted">Carga: CPU / RAM / SWAP / RED / DISCO (.txt estilo sar/mpstat/iostat)</div>
+  </header>
+  <main>
+    <div class="grid">
+      <div class="card">
+        <h2>Cargar archivos (.txt)</h2>
+        <div id="drop" class="dropzone">
+          Arrastra: <b>lk_procesadores.txt</b>, <b>lk_ram.txt</b>, <b>lk_swap.txt</b>, <b>lk_red.txt</b>, <b>lk_bloques.txt</b><br/>
+          — o —<br/>
+          <label for="filePicker"><button>Elegir archivos</button></label>
+          <input id="filePicker" type="file" accept=".txt" multiple />
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <div class="pill"><b>Detectados:</b> <span id="detected">—</span></div>
+          <div class="pill"><b>Host:</b> <span id="host">—</span></div>
+          <div class="pill"><b>Fecha:</b> <span id="fecha">—</span></div>
+        </div>
+        <div class="kpi" style="margin-top:10px;">
+          <div class="tile"><div class="label">CPU pico ocupado</div><div id="kpiCpuMax" class="value">—</div></div>
+          <div class="tile"><div class="label">RAM pico usada</div><div id="kpiRamMax" class="value">—</div></div>
+          <div class="tile"><div class="label">SWAP pico usada</div><div id="kpiSwapMax" class="value">—</div></div>
+          <div class="tile"><div class="label">Red pico RX/TX (kB/s)</div><div id="kpiNetMax" class="value">—</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Opciones</h2>
+        <div class="row" style="gap:12px;">
+          <label>Interfaz de red:
+            <select id="ifaceSelect"><option value="">(auto)</option></select>
+          </label>
+          <label>CPU vista:
+            <select id="cpuSelect"><option value="all">ALL/Promedio</option></select>
+          </label>
+          <label>Disco:
+            <select id="diskSelect"><option value="">(auto)</option></select>
+          </label>
+          <button id="btnReset">Limpiar datos</button>
+        </div>
+      </div>
+
+      <div class="card" style="grid-column: 1 / -1;">
+        <h2>CPU ocupado (%)</h2>
+        <canvas id="chartCpu"></canvas>
+      </div>
+
+      <div class="card">
+        <h2>Memoria usada (%)</h2>
+        <canvas id="chartRam"></canvas>
+      </div>
+
+      <div class="card">
+        <h2>SWAP usada (%)</h2>
+        <canvas id="chartSwap"></canvas>
+      </div>
+
+      <div class="card" style="grid-column: 1 / -1;">
+        <h2>Red: RX/TX (kB/s)</h2>
+        <canvas id="chartNet"></canvas>
+      </div>
+
+      <div class="card" style="grid-column: 1 / -1;">
+        <h2>Disco: %util / tps</h2>
+        <canvas id="chartDisk"></canvas>
+      </div>
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/luxon@3.4.4/build/global/luxon.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-luxon@1.3.1/dist/chartjs-adapter-luxon.umd.min.js"></script>
+
+  <script>
+  var state = { host:null, fecha:null, cpu:{}, cpuList:[], ram:[], swap:[], net:{}, disk:{}, filesLoaded:[] };
+
+  function parseDateToken(timeStr, dateFromHeader){
+    try{ var d = new Date((dateFromHeader || '') + ' ' + timeStr); if(!isNaN(d.getTime())) return d; }catch(e){}
+    var now = new Date(); return new Date(now.getFullYear()+'-'+(now.getMonth()+1)+'-'+now.getDate()+' '+timeStr);
+  }
+  function splitTokens(line){ return line.replace(/^\s+|\s+$/g,'').split(/\s+/); }
+  function num(x){ var v = parseFloat(x); return isNaN(v) ? null : v; }
+  function detectHeaderDateHost(text){
+    var re = new RegExp('Linux[^\\(]*\\(([^\\)]+)\\)\\s+(\\d{2}\\/\\d{2}\\/\\d{4})','i'); var m = text.match(re);
+    return { host: m && m[1] ? m[1] : null, date: m && m[2] ? m[2] : null };
+  }
+  function addDetected(name){ if(state.filesLoaded.indexOf(name)===-1) state.filesLoaded.push(name); document.getElementById('detected').textContent = state.filesLoaded.join(', '); }
+  function setMeta(h,d){ if(h && !state.host){ state.host=h; document.getElementById('host').textContent=h; } if(d && !state.fecha){ state.fecha=d; document.getElementById('fecha').textContent=d; } }
+
+  function parseSwap(text){
+    var meta = detectHeaderDateHost(text); setMeta(meta.host, meta.date);
+    var header = null, lines = text.split(/\r?\n/);
+    var reHdr = new RegExp('kbswpfree.*kbswpused','i'); var reRow = new RegExp('^\\d{2}:\\d{2}:\\d{2}\\s+(AM|PM)\\s+'); var rePct = new RegExp('%swpused','i');
+    for(var i=0;i<lines.length;i++){ var line = lines[i]; if(!line.trim()) continue;
+      if(reHdr.test(line)){ header = splitTokens(line); continue; }
+      if(reRow.test(line)){ if(!header) continue; var tk = splitTokens(line); var time = tk[0]+' '+tk[1];
+        var idx=-1; for(var j=0;j<header.length;j++){ if(rePct.test(header[j])){ idx=j; break; } }
+        if(idx>-1 && tk[idx+1]!=null){ var used = num(tk[idx+1]); if(used!=null) state.swap.push({ t: parseDateToken(time, state.fecha), usedPct: used }); }
+      } }
+    addDetected('lk_swap.txt');
+  }
+
+  function parseRam(text){
+    var meta = detectHeaderDateHost(text); setMeta(meta.host, meta.date);
+    var header = null, lines = text.split(/\r?\n/);
+    var reHdr = new RegExp('kbmemfree.*kbmemused','i'); var reRow = new RegExp('^\\d{2}:\\d{2}:\\d{2}\\s+(AM|PM)\\s+');
+    var rePct = new RegExp('%memused','i'); var reFree = new RegExp('kbmemfree','i'); var reUsed = new RegExp('kbmemused','i');
+    for(var i=0;i<lines.length;i++){ var line = lines[i]; if(!line.trim()) continue;
+      if(reHdr.test(line)){ header = splitTokens(line); continue; }
+      if(reRow.test(line)){ if(!header) continue; var tk = splitTokens(line); var time = tk[0]+' '+tk[1];
+        var idxPct=-1; for(var j=0;j<header.length;j++){ if(rePct.test(header[j])){ idxPct=j; break; } }
+        var usedPct = null; if(idxPct>-1){ usedPct = num(tk[idxPct+1]); } else {
+          var iFree=-1, iUsed=-1; for(var j2=0;j2<header.length;j2++){ if(reFree.test(header[j2])) iFree=j2; if(reUsed.test(header[j2])) iUsed=j2; }
+          if(iFree>-1 && iUsed>-1){ var free = num(tk[iFree+1]); var used = num(tk[iUsed+1]); if(free!=null && used!=null && (free+used)>0){ usedPct = used/(free+used)*100; } }
+        }
+        if(usedPct!=null) state.ram.push({ t: parseDateToken(time, state.fecha), usedPct: usedPct });
+      } }
+    addDetected('lk_ram.txt');
+  }
+
+  function parseCpu(text){
+    var meta = detectHeaderDateHost(text); setMeta(meta.host, meta.date);
+    var header = null, lines = text.split(/\r?\n/);
+    var reHdr = new RegExp('\\bCPU\\b\\s+%us(er|r)\\b','i'); var reRow = new RegExp('^\\d{2}:\\d{2}:\\d{2}\\s+(AM|PM)\\s+'); var reIdle = new RegExp('%idle','i');
+    for(var i=0;i<lines.length;i++){ var line = lines[i]; if(!line.trim()) continue;
+      if(reHdr.test(line)){ header = splitTokens(line); continue; }
+      if(reRow.test(line)){ var tk = splitTokens(line); var time = tk[0]+' '+tk[1]; var cpuId = tk[2]; var busy = null;
+        if(header){ var iIdle=-1; for(var j=0;j<header.length;j++){ if(reIdle.test(header[j])){ iIdle=j; break; } } if(iIdle>-1){ var idle = num(tk[iIdle+1]); if(idle!=null) busy = 100-idle; } }
+        else { var idle2 = num(tk[tk.length-1]); if(idle2!=null) busy = 100-idle2; }
+        if(busy!=null){ if(!state.cpu[cpuId]) state.cpu[cpuId]=[]; state.cpu[cpuId].push({ t: parseDateToken(time, state.fecha), busy: busy }); }
+      } }
+    state.cpuList = Object.keys(state.cpu).sort(function(a,b){ if(a==='all')return -1; if(b==='all')return 1; return a>b?1:-1; });
+    var sel = document.getElementById('cpuSelect'); sel.innerHTML=''; for(var k=0;k<state.cpuList.length;k++){ var id=state.cpuList[k]; var opt=document.createElement('option'); opt.value=id; opt.textContent=id.toUpperCase(); sel.appendChild(opt); }
+    addDetected('lk_procesadores.txt');
+  }
+
+  function parseNet(text){
+    var meta = detectHeaderDateHost(text); setMeta(meta.host, meta.date);
+    var header = null, lines = text.split(/\r?\n/);
+    var reHdr = new RegExp('\\bIFACE\\b\\s+rxpck\\/s','i'); var reRow = new RegExp('^\\d{2}:\\d{2}:\\d{2}\\s+(AM|PM)\\s+');
+    var reRx = new RegExp('rxkB\\/s','i'); var reTx = new RegExp('txkB\\/s','i');
+    for(var i=0;i<lines.length;i++){ var line = lines[i]; if(!line.trim()) continue;
+      if(reHdr.test(line)){ header = splitTokens(line); continue; }
+      if(reRow.test(line)){ var tk = splitTokens(line); var time = tk[0]+' '+tk[1]; var iface = tk[2]; var rx=null, tx=null;
+        if(header){ var iRx=-1,iTx=-1; for(var j=0;j<header.length;j++){ if(reRx.test(header[j])) iRx=j; if(reTx.test(header[j])) iTx=j; }
+          if(iRx>-1 && tk[iRx+1]!=null) rx = num(tk[iRx+1]); if(iTx>-1 && tk[iTx+1]!=null) tx = num(tk[iTx+1]);
+        } else { rx = num(tk[5]); tx = num(tk[6]); } // fallback sar -n DEV
+        if(rx==null && tx==null) continue;
+        if(!state.net[iface]) state.net[iface]=[]; state.net[iface].push({ t: parseDateToken(time, state.fecha), rx: rx?rx:0, tx: tx?tx:0 });
+      } }
+    var ifaceSelect = document.getElementById('ifaceSelect'); ifaceSelect.innerHTML = '<option value=\"\">(auto)</option>';
+    var first=null; for(var ifc in state.net){ if(!first) first=ifc; var opt=document.createElement('option'); opt.value=ifc; opt.textContent=ifc; ifaceSelect.appendChild(opt); }
+    if(first && Object.keys(state.net).length===1){ ifaceSelect.value = first; }
+    addDetected('lk_red.txt');
+  }
+
+  function parseDisk(text){
+    var meta = detectHeaderDateHost(text); setMeta(meta.host, meta.date);
+    var header = null, lines = text.split(/\r?\n/);
+    var reHdr = new RegExp('\\btps\\b.*rkB\\/s.*wkB\\/s.*DEV\\b','i'); var reRow = new RegExp('^\\d{2}:\\d{2}:\\d{2}\\s+(AM|PM)\\s+'); var reUtil = new RegExp('%util','i'); var reTps  = new RegExp('\\btps\\b','i');
+    for(var i=0;i<lines.length;i++){ var line = lines[i]; if(!line.trim()) continue;
+      if(reHdr.test(line)){ header = splitTokens(line); continue; }
+      if(reRow.test(line)){ if(!header) continue; var tk = splitTokens(line); var time = tk[0]+' '+tk[1]; var dev = tk[tk.length-1];
+        var iUtil=-1,iTps=-1; for(var j=0;j<header.length;j++){ if(reUtil.test(header[j])) iUtil=j; if(reTps.test(header[j])) iTps=j; }
+        var util = iUtil>-1 ? num(tk[iUtil+1]) : null; var tps = iTps>-1 ? num(tk[iTps+1]) : null;
+        if(util!=null || tps!=null){ if(!state.disk[dev]) state.disk[dev]=[]; state.disk[dev].push({ t: parseDateToken(time, state.fecha), util: util?util:0, tps: tps?tps:0 }); }
+      } }
+    var diskSelect = document.getElementById('diskSelect'); diskSelect.innerHTML = '<option value=\"\">(auto)</option>'; for(var d in state.disk){ var opt=document.createElement('option'); opt.value=d; opt.textContent=d; diskSelect.appendChild(opt); }
+    addDetected('lk_bloques.txt');
+  }
+
+  function handleFiles(fileList){
+    for(var i=0;i<fileList.length;i++){ (function(f){ var reader = new FileReader(); reader.onload = function(){
+          var txt = reader.result || ''; var name = (f.name || '').toLowerCase();
+          if(name.indexOf('swap')>-1) parseSwap(txt);
+          else if(name.indexOf('ram')>-1) parseRam(txt);
+          else if(name.indexOf('proc')>-1 || name.indexOf('cpu')>-1) parseCpu(txt);
+          else if(name.indexOf('red')>-1 || name.indexOf('net')>-1) parseNet(txt);
+          else if(name.indexOf('bloq')>-1 || name.indexOf('disk')>-1) parseDisk(txt);
+          else {
+            if(/kbswpfree.*kbswpused/i.test(txt)) parseSwap(txt);
+            else if(/kbmemfree.*kbmemused/i.test(txt)) parseRam(txt);
+            else if(/\bCPU\b\s+%us(er|r)\b/i.test(txt)) parseCpu(txt);
+            else if(/\bIFACE\b\s+rxpck\/s/i.test(txt) || /^\d{2}:\d{2}:\d{2}\s+(AM|PM)\s+\S+\s+\d+\.\d+/.test(txt)) parseNet(txt);
+            else if(/\btps\b.*rkB\/s.*wkB\/s.*DEV\b/i.test(txt)) parseDisk(txt);
+          }
+          computeKpis(); renderAll();
+        }; reader.readAsText(f); })(fileList[i]); }
+  }
+
+  var drop = document.getElementById('drop'); var picker = document.getElementById('filePicker');
+  drop.addEventListener('dragover', function(e){ e.preventDefault(); drop.classList.add('dragover'); });
+  drop.addEventListener('dragleave', function(){ drop.classList.remove('dragover'); });
+  drop.addEventListener('drop', function(e){ e.preventDefault(); drop.classList.remove('dragover'); if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length){ handleFiles(e.dataTransfer.files); } });
+  picker.addEventListener('change', function(e){ if(e.target.files && e.target.files.length){ handleFiles(e.target.files); } });
+
+  document.getElementById('btnReset').addEventListener('click', function(){
+    state = { host:null, fecha:null, cpu:{}, cpuList:[], ram:[], swap:[], net:{}, disk:{}, filesLoaded:[] };
+    document.getElementById('host').textContent='—'; document.getElementById('fecha').textContent='—'; document.getElementById('detected').textContent='—';
+    document.getElementById('kpiCpuMax').textContent='—'; document.getElementById('kpiRamMax').textContent='—'; document.getElementById('kpiSwapMax').textContent='—'; document.getElementById('kpiNetMax').textContent='—';
+    destroyCharts(); document.getElementById('cpuSelect').innerHTML='<option value=\"all\">ALL/Promedio</option>';
+    document.getElementById('ifaceSelect').innerHTML='<option value=\"\">(auto)</option>'; document.getElementById('diskSelect').innerHTML='<option value=\"\">(auto)</option>';
+  });
+
+  function computeKpis(){
+    var cpuMax = null; for(var id in state.cpu){ var arr = state.cpu[id]; for(var i=0;i<arr.length;i++){ cpuMax = Math.max(cpuMax===null?0:cpuMax, arr[i].busy); } }
+    if(cpuMax!==null) document.getElementById('kpiCpuMax').textContent = cpuMax.toFixed(1)+'%';
+    var ramMax = null; for(var i=0;i<state.ram.length;i++){ ramMax = Math.max(ramMax===null?0:ramMax, state.ram[i].usedPct); }
+    if(ramMax!==null) document.getElementById('kpiRamMax').textContent = ramMax.toFixed(1)+'%';
+    var swapMax = null; for(var i=0;i<state.swap.length;i++){ swapMax = Math.max(swapMax===null?0:swapMax, state.swap[i].usedPct); }
+    if(swapMax!==null) document.getElementById('kpiSwapMax').textContent = swapMax.toFixed(2)+'%';
+    var rxMax=null, txMax=null; for(var ifc in state.net){ var a = state.net[ifc]; for(var j=0;j<a.length;j++){ rxMax = Math.max(rxMax===null?0:rxMax, a[j].rx); txMax = Math.max(txMax===null?0:txMax, a[j].tx); } }
+    if(rxMax!==null || txMax!==null){ document.getElementById('kpiNetMax').textContent = (rxMax!==null?rxMax.toFixed(1):'—') + ' / ' + (txMax!==null?txMax.toFixed(1):'—'); }
+  }
+
+  var cpuChart, ramChart, swapChart, netChart, diskChart;
+  function destroyCharts(){ if(cpuChart)cpuChart.destroy(); if(ramChart)ramChart.destroy(); if(swapChart)swapChart.destroy(); if(netChart)netChart.destroy(); if(diskChart)diskChart.destroy(); cpuChart=ramChart=swapChart=netChart=diskChart=null; }
+
+  function renderCpu(){
+    var sel = document.getElementById('cpuSelect'); var ctx = document.getElementById('chartCpu').getContext('2d');
+    if(!state.cpu || Object.keys(state.cpu).length===0){ if(cpuChart){cpuChart.destroy();} cpuChart=null; return; }
+    var cpuSel = (sel.value || 'all').toLowerCase(); var series;
+    if(cpuSel==='all' || !state.cpu[cpuSel]){ var map = {}; for(var id in state.cpu){ var arr = state.cpu[id];
+        for(var i=0;i<arr.length;i++){ var t = +arr[i].t; if(!map[t]) map[t]={ sum:0, cnt:0, d: arr[i].t }; map[t].sum += arr[i].busy; map[t].cnt += 1; } }
+      var tmp=[]; for(var k in map){ tmp.push(map[k]); } tmp.sort(function(a,b){ return a.d - b.d; }); series=[]; for(var i2=0;i2<tmp.length;i2++){ series.push({ t: tmp[i2].d, busy: tmp[i2].sum/tmp[i2].cnt }); }
+    }else{ series = state.cpu[cpuSel].slice().sort(function(a,b){ return a.t - b.t; }); }
+    var labels = [], data = []; for(var i3=0;i3<series.length;i3++){ labels.push(series[i3].t); data.push(series[i3].busy); }
+    if(cpuChart) cpuChart.destroy();
+    cpuChart = new Chart(ctx, { type:'line', data:{ labels:labels, datasets:[{ label:'CPU ocupado (%)', data:data, tension:0.25, fill:false, pointRadius:0 }]},
+      options:{ responsive:true, maintainAspectRatio:false, scales:{ x:{ type:'time', time:{ unit:'minute' } }, y:{ beginAtZero:true, suggestedMax:100, ticks:{ callback:function(v){ return v+'%'; } } } } }
+      });
+  }
+
+  function renderRam(){
+    var ctx = document.getElementById('chartRam').getContext('2d'); if(state.ram.length===0){ if(ramChart){ramChart.destroy();} ramChart=null; return; }
+    var labels=[], data=[]; for(var i=0;i<state.ram.length;i++){ labels.push(state.ram[i].t); data.push(state.ram[i].usedPct); }
+    if(ramChart) ramChart.destroy(); ramChart = new Chart(ctx, { type:'line', data:{ labels:labels, datasets:[{ label:'Memoria usada (%)', data:data, tension:0.25, fill:false, pointRadius:0 }]},
+      options:{ responsive:true, maintainAspectRatio:false, scales:{ x:{ type:'time', time:{ unit:'minute' } }, y:{ beginAtZero:true, suggestedMax:100, ticks:{ callback:function(v){ return v+'%'; } } } } }
+
+    });
+
+  }
+
+  function renderSwap(){
+    var ctx = document.getElementById('chartSwap').getContext('2d'); if(state.swap.length===0){ if(swapChart){swapChart.destroy();} swapChart=null; return; }
+    var labels=[], data=[]; for(var i=0;i<state.swap.length;i++){ labels.push(state.swap[i].t); data.push(state.swap[i].usedPct); }
+    if(swapChart) swapChart.destroy(); swapChart = new Chart(ctx, { type:'line', data:{ labels:labels, datasets:[{ label:'SWAP usada (%)', data:data, tension:0.25, fill:false, pointRadius:0 }]},
+      options:{ responsive:true, maintainAspectRatio:false, scales:{ x:{ type:'time', time:{ unit:'minute' } }, y:{ beginAtZero:true, suggestedMax:100, ticks:{ callback:function(v){ return v+'%'; } } } } }
+    
+    });
+  }
+
+  function renderNet(){
+    var ctx = document.getElementById('chartNet').getContext('2d'); var sel = document.getElementById('ifaceSelect'); var iface = (sel.value || '').trim();
+    if(!iface){ var best=null, bestAvg=-1; for(var ifc in state.net){ var arr = state.net[ifc] || []; if(!arr.length) continue; var sum=0; for(var i=0;i<arr.length;i++){ sum+=arr[i].rx; } var avg = sum/arr.length; if(avg>bestAvg){ bestAvg=avg; best=ifc; } } iface = best; }
+    var arr2 = (iface && state.net[iface]) ? state.net[iface].slice().sort(function(a,b){ return a.t - b.t; }) : []; if(arr2.length===0){ if(netChart){netChart.destroy();} netChart=null; return; }
+    var labels=[], rx=[], tx=[]; for(var i=0;i<arr2.length;i++){ labels.push(arr2[i].t); rx.push(arr2[i].rx); tx.push(arr2[i].tx); }
+    if(netChart) netChart.destroy(); netChart = new Chart(ctx, { type:'line', data:{ labels:labels, datasets:[
+      { label:(iface || '(sin datos)')+' RX (kB/s)', data:rx, tension:0.25, fill:false, pointRadius:0 },
+      { label:(iface || '(sin datos)')+' TX (kB/s)', data:tx, tension:0.25, fill:false, pointRadius:0 }
+    ]}, options:{ responsive:true, maintainAspectRatio:false, scales:{ x:{ type:'time', time:{ unit:'minute' } }, y:{ beginAtZero:true } } }
+    });
+  }
+
+  function renderDisk(){
+    var ctx = document.getElementById('chartDisk').getContext('2d'); var sel = document.getElementById('diskSelect'); var dev = (sel.value || '').trim();
+    if(!dev){ var best=null, peak=-1; for(var d in state.disk){ var arr = state.disk[d] || []; for(var i=0;i<arr.length;i++){ if(arr[i].util>peak){ peak=arr[i].util; best=d; } } } dev = best; }
+    var arr2 = (dev && state.disk[dev]) ? state.disk[dev].slice().sort(function(a,b){ return a.t - b.t; }) : []; if(arr2.length===0){ if(diskChart){diskChart.destroy();} diskChart=null; return; }
+    var labels=[], util=[], tps=[]; for(var i=0;i<arr2.length;i++){ labels.push(arr2[i].t); util.push(arr2[i].util); tps.push(arr2[i].tps); }
+    if(diskChart) diskChart.destroy(); diskChart = new Chart(ctx, { type:'line', data:{ labels:labels, datasets:[
+      { label:(dev || '(sin datos)')+' %util', data:util, tension:0.25, fill:false, pointRadius:0, yAxisID:'y1' },
+      { label:(dev || '(sin datos)')+' tps', data:tps, tension:0.25, fill:false, pointRadius:0, yAxisID:'y2' }
+    ]}, options:{ responsive:true, maintainAspectRatio:false, scales:{ x:{ type:'time', time:{ unit:'minute' } }, y1:{ beginAtZero:true, suggestedMax:100, position:'left', ticks:{ callback:function(v){ return v+'%'; } } }, y2:{ beginAtZero:true, position:'right' } } }
+    });
+  }
+
+  function renderAll(){ renderCpu(); renderRam(); renderSwap(); renderNet(); renderDisk(); }
+
+  document.getElementById('ifaceSelect').addEventListener('change', renderNet);
+  document.getElementById('cpuSelect').addEventListener('change', renderCpu);
+  document.getElementById('diskSelect').addEventListener('change', renderDisk);
+  </script>
+</body>
+</html>
